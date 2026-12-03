@@ -1,4 +1,8 @@
-import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
+import {
+  type ExtensionAPI,
+  type ExtensionToolContext,
+  VERSION,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { LoopIntegration } from "./integration.js";
 import { createScriptRunner } from "./script.js";
@@ -60,12 +64,14 @@ export default function piLoopExtension(pi: ExtensionAPI): void {
     );
   }
 
+  // spike: the latest pi-loop tool call's context, reused to run loop scripts with tools.
+  let toolCtx: ExtensionToolContext | undefined;
   const loop = new LoopIntegration(
     {
       sendMessage: (message, options) => pi.sendMessage(message, options),
       appendEntry: (customType, data) => pi.appendEntry(customType, data),
     },
-    createScriptRunner(pi),
+    createScriptRunner(pi, () => toolCtx),
   );
   pi.on("session_start", (event, ctx) => loop.recover(ctx, event.reason));
   pi.on("agent_start", () => loop.agentStarted());
@@ -99,7 +105,8 @@ export default function piLoopExtension(pi: ExtensionAPI): void {
     description:
       'Create a scheduled task that runs a prompt on a recurring interval, or update an existing one in place.\n\nUse this tool when a user asks you to loop, repeat, or schedule a prompt or a task.\n\nSet fire_immediately: true to also fire once on creation; by default the first run waits for the interval.\n\nTo change an existing task, pass its id: provided fields replace old values, omitted ones are unchanged, and the schedule keeps its phase. An unknown id errors.\n\nUsage notes:\n- Interval format: "5m" (minutes), "2h" (hours), "1d" (days), "60s" (seconds, min 60)\n- Maximum 50 scheduled tasks at once\n- Tasks auto-expire after 7 days',
     parameters: SchedulerCreateParams,
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      toolCtx = ctx;
       return loop.createTool(params);
     },
   });
@@ -110,7 +117,8 @@ export default function piLoopExtension(pi: ExtensionAPI): void {
     description:
       "List all active scheduled tasks with their IDs, prompts, intervals, and next fire times.",
     parameters: SchedulerListParams,
-    async execute() {
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      toolCtx = ctx;
       return loop.listTool();
     },
   });
@@ -121,7 +129,8 @@ export default function piLoopExtension(pi: ExtensionAPI): void {
     description:
       "Cancel a scheduled task by ID from scheduler_list or scheduler_create. Removes future and locally pending fires. Does not abort work already sent to the model.",
     parameters: SchedulerDeleteParams,
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      toolCtx = ctx;
       return loop.deleteTool(params.id);
     },
   });

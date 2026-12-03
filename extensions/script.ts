@@ -2,6 +2,7 @@ import {
   createCodemodeExtension,
   type ExtensionAPI,
   type ExtensionContext,
+  type ExtensionToolContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ScriptOutcome } from "./session-scheduler.js";
@@ -46,7 +47,10 @@ export type ScriptRunner = (
  * and `store`/`load` like any codemode script but no tools: outside a turn there is no
  * `executeTool()` that applies Pi's tool hooks and permission checks.
  */
-export function createScriptRunner(pi: Pick<ExtensionAPI, "appendEntry">): ScriptRunner {
+export function createScriptRunner(
+  pi: Pick<ExtensionAPI, "appendEntry" | "getAllTools">,
+  cachedToolCtx: () => ExtensionToolContext | undefined = () => undefined,
+): ScriptRunner {
   let codemode: ToolDefinition | undefined;
   return async (script, taskId, ctx, signal) => {
     if (!codemode) {
@@ -55,15 +59,24 @@ export function createScriptRunner(pi: Pick<ExtensionAPI, "appendEntry">): Scrip
           codemode = definition;
         },
         appendEntry: (customType: string, data: unknown) => pi.appendEntry(customType, data),
-        getAllTools: () => [],
+        getAllTools: () => pi.getAllTools(),
         getSettings: () => ({}),
       } as unknown as ExtensionAPI);
       if (!codemode) throw new Error("Pi's codemode tool is unavailable");
     }
-    const toolCtx = Object.assign(Object.create(ctx), {
-      tools: [],
-      executeTool: () => Promise.reject(new Error("Loop scripts cannot call tools")),
-    });
+    // spike: `codemode` is `model-only`, so ctx.executeTool("codemode") always answers "Tool codemode
+    // not found". Instead run our own codemode instance and lend it the tools and executeTool() of
+    // the latest pi-loop tool call's context; nested calls then go through Pi's tool pipeline.
+    const cached = cachedToolCtx();
+    const toolCtx = cached
+      ? Object.assign(Object.create(ctx), {
+          tools: cached.tools,
+          executeTool: cached.executeTool,
+        })
+      : Object.assign(Object.create(ctx), {
+          tools: [],
+          executeTool: () => Promise.reject(new Error("Loop scripts cannot call tools")),
+        });
     const result = await codemode.execute(
       `pi-loop-${taskId}-${Date.now()}`,
       { code: wrapScript(script) },

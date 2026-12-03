@@ -28,6 +28,7 @@ describe("loop script runner", () => {
     const appended: Array<{ customType: string; data: unknown }> = [];
     const run = createScriptRunner({
       appendEntry: (customType, data) => appended.push({ customType, data }),
+      getAllTools: () => [],
     });
     const signal = new AbortController().signal;
     const exec = (script: string) => run(script, "abcd1234", fakeContext(), signal);
