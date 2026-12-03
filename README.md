@@ -46,6 +46,36 @@ In TUI, the loop summary stays on one screen row above the input; long prompts a
 | `/loop check CI` | pick an interval, default `5m`, tell you, do not ask |
 | `/loop` / `/loop 15m` | no prompt → `.pi/loop.md`, `~/.pi/agent/loop.md`, or the built-in maintenance prompt |
 
+## Loop scripts
+
+`scheduler_create` takes an optional `script`: [codemode](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/codemode.md) JavaScript, written as the body of an async function. When the loop is due (same idle and coalescing rules), the script runs first in Pi's codemode sandbox, without a model turn:
+
+- Returns `undefined`, `null` or `false`, or calls `exit()` without output: this fire is skipped. The next deadline advances as usual.
+- Returns another value or produces output (`text()`, `console.log()`): the loop fires, with the script's output appended to the prompt.
+- Throws or times out: the loop fires with the error.
+
+Scripts get `models` (for example `models.classify()` with a decision model) and `store()`/`load()`, which share the session's codemode store; use loop-specific keys. They cannot call tools: outside a turn Pi has no tool call path that applies its hooks and permission checks. A script runs for at most 5 minutes; `// @options: {"timeout_ms": …}` on its first line shortens that. To change a script, pass the loop `id` and a new `script`; an empty string removes it. `/loops` and the widget show `script`, or `script skipped` after a skipped fire.
+
+This script wakes the model only when TypeSafe's Jev judges the stored build status worth attention:
+
+```js
+const jev = await models.getModelOfType("classifier", "typesafe", "jev-latest");
+const status = load("deploy-watch:status") ?? "unknown";
+const result = await models.classify(jev, {
+  state: { status },
+  questions: {
+    attention: {
+      type: "bool",
+      instructions: "Does this deploy status need a person to act?",
+      criteria: { true: "Failed, stuck, or unknown", false: "Healthy or still progressing normally" },
+    },
+  },
+});
+if (result.stopReason !== "stop") return `classify failed: ${result.errorMessage}`;
+const p = result.answers.attention.probability;
+return p > 0.5 ? { status, attention: p } : false;
+```
+
 ## Limits
 
 - Interval: `Ns` / `Nm` / `Nh` / `Nd`. Below 60 seconds is raised to `60s`. Above 7 days is rejected.

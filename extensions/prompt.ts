@@ -56,13 +56,27 @@ export function loopScheduleInstruction(args: string, maintenancePrompt: string)
   ].join("\n");
 }
 
-export function buildScheduledContent(prompt: string, id: string, interval: string): string {
-  return [
+export function buildScheduledContent(
+  prompt: string,
+  id: string,
+  interval: string,
+  scriptOutput?: string,
+): string {
+  const lines = [
     `Scheduled task ${id} (every ${interval}, recurring).`,
     "Execute the prompt below. Previous results from earlier executions of this task may appear above.",
     "",
     prompt,
-  ].join("\n");
+  ];
+  if (scriptOutput != null) {
+    lines.push(
+      "",
+      "## Loop script result",
+      "The loop's script ran first and woke you with:",
+      scriptOutput,
+    );
+  }
+  return lines.join("\n");
 }
 
 export function resolveMaintenancePrompt(options: {

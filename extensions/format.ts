@@ -20,16 +20,19 @@ export function formatDue(nextFireAt: string | null, now: number): string {
 
 export function formatLoopState(item: SchedulerListItem, now: number): string {
   if (item.running) return "running";
+  if (item.checking) return "checking";
   if (item.stopped) return "stopped";
   if (item.pending) return "waiting";
   return `next ${formatDue(item.next_fire_at, now)}`;
 }
 
 export function formatLoopLine(item: SchedulerListItem, now: number): string {
+  const parts = [`[loop] ${formatLoopState(item, now)}`];
+  if (item.has_script)
+    parts.push(item.last_dispatch?.status === "skipped" ? "script skipped" : "script");
   const preview = item.prompt_preview.trim();
-  return preview
-    ? `[loop] ${formatLoopState(item, now)} · ${preview}`
-    : `[loop] ${formatLoopState(item, now)}`;
+  if (preview) parts.push(preview);
+  return parts.join(" · ");
 }
 
 export function formatWidgetLines(items: SchedulerListItem[], now: number): string[] {

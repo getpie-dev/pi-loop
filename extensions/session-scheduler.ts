@@ -4,6 +4,7 @@ import {
   assertPromptSize,
   buildScheduledContent,
   type LoopMessageDetails,
+  PROMPT_MAX_BYTES,
   previewPrompt,
 } from "./prompt.js";
 
@@ -19,7 +20,12 @@ export interface LoopDispatch {
   isIdle(): boolean;
   hasPendingMessages(): boolean;
   sendScheduled(payload: { content: string; details: LoopMessageDetails }): void;
+  /** Runs a loop's script before a fire; without it, script loops fire unconditionally. */
+  runScript?(script: string, taskId: string): Promise<ScriptOutcome>;
 }
+
+/** `wake: false` skips this fire; otherwise `output` is appended to the fired prompt. */
+export type ScriptOutcome = { wake: false } | { wake: true; output: string };
 
 export interface LoopTask {
   id: string;
@@ -33,16 +39,24 @@ export interface LoopTask {
   anchorAt?: number | null;
   pendingSince: number | null;
   stopped: boolean;
+  script?: string;
   lastDispatch?: DispatchFact;
 }
 
 export type TaskDefinition = Pick<
   LoopTask,
-  "id" | "prompt" | "interval" | "createdAt" | "expiresAt" | "stopped" | "anchorAt"
+  "id" | "prompt" | "interval" | "createdAt" | "expiresAt" | "stopped" | "anchorAt" | "script"
 >;
 
 export interface DispatchFact {
-  status: "dispatched" | "started" | "settled" | "unconfirmed" | "unconfirmed_timeout";
+  status:
+    | "checking"
+    | "skipped"
+    | "dispatched"
+    | "started"
+    | "settled"
+    | "unconfirmed"
+    | "unconfirmed_timeout";
   at: string;
 }
 
@@ -50,17 +64,24 @@ export interface InFlight {
   taskId: string;
   started: boolean;
   dispatchedAt: number;
+  /** The task's script is running; no model turn has been requested yet. */
+  checking?: boolean;
 }
 
 export interface CreateInput {
   prompt: string;
   interval: string;
   fireImmediately?: boolean;
+  script?: string;
 }
 
-export type UpdateInput =
-  | { id: string; prompt: string; interval?: string }
-  | { id: string; interval: string; prompt?: string };
+/** Omitted fields stay unchanged; an empty `script` removes it. */
+export interface UpdateInput {
+  id: string;
+  prompt?: string;
+  interval?: string;
+  script?: string;
+}
 
 export interface MutationOutcome<T> {
   value: T;
@@ -86,7 +107,9 @@ export interface SchedulerListItem {
   expires_at: string | null;
   pending: boolean;
   running: boolean;
+  checking: boolean;
   stopped: boolean;
+  has_script: boolean;
   last_dispatch?: DispatchFact;
 }
 
@@ -129,7 +152,7 @@ export class SessionLoopScheduler {
   }
 
   markStarted(): void {
-    if (this.stale() || !this.inFlight) return;
+    if (this.stale() || !this.inFlight || this.inFlight.checking) return;
     this.inFlight.started = true;
     this.recordDispatch(this.inFlight.taskId, "started");
     this.notify();
@@ -139,7 +162,7 @@ export class SessionLoopScheduler {
     if (this.stale()) return;
     const flight = this.inFlight;
     if (flight?.started) this.finishFlight(flight);
-    else if (flight) this.releaseUnstarted(flight);
+    else if (flight && !flight.checking) this.releaseUnstarted(flight);
     this.notify();
     if (this.drainTimer) clearTimeout(this.drainTimer);
     this.drainTimer = setTimeout(() => {
@@ -156,6 +179,7 @@ export class SessionLoopScheduler {
     if (
       this.inFlight &&
       !this.inFlight.started &&
+      !this.inFlight.checking &&
       now - this.inFlight.dispatchedAt > DISPATCH_CONFIRM_MS
     ) {
       this.releaseUnstarted(this.inFlight, true);
@@ -172,6 +196,7 @@ export class SessionLoopScheduler {
   create(input: CreateInput): MutationOutcome<CreateResult> {
     this.assertActive();
     this.assertPrompt(input.prompt);
+    if (input.script != null) assertScriptSize(input.script);
     this.assertCapacity();
     const parsed = parseInterval(input.interval);
     const now = this.host.clock.now();
@@ -190,6 +215,7 @@ export class SessionLoopScheduler {
       anchorAt: nextFireAt,
       pendingSince: fireImmediately ? now : null,
       stopped: false,
+      ...(input.script?.trim() ? { script: input.script } : {}),
     };
     this.add(task);
     const warning = this.mutated();
@@ -201,8 +227,10 @@ export class SessionLoopScheduler {
     const task = this.tasks.get(input.id);
     if (!task) throw new LoopError("TASK_NOT_FOUND", `no scheduled loop with id ${input.id}`);
     if (input.prompt != null) this.assertPrompt(input.prompt);
+    if (input.script != null) assertScriptSize(input.script);
     const parsed = input.interval != null ? parseInterval(input.interval) : undefined;
     if (input.prompt != null) task.prompt = input.prompt;
+    if (input.script != null) task.script = input.script.trim() ? input.script : undefined;
     if (parsed) {
       if (parsed.ms !== task.intervalMs) task.anchorAt = task.nextFireAt;
       task.interval = parsed.compact;
@@ -317,14 +345,53 @@ export class SessionLoopScheduler {
     }
     const now = this.host.clock.now();
     if (now >= task.expiresAt) return false;
-    this.inFlight = { taskId: task.id, started: false, dispatchedAt: now };
-    this.recordDispatch(task.id, "dispatched");
     task.pendingSince = null;
+    const runScript = this.host.dispatch.runScript;
+    if (task.script && runScript) {
+      const flight: InFlight = {
+        taskId: task.id,
+        started: false,
+        dispatchedAt: now,
+        checking: true,
+      };
+      this.inFlight = flight;
+      this.recordDispatch(task.id, "checking");
+      void this.check(flight, runScript(task.script, task.id));
+      return true;
+    }
+    this.send(task);
+    return true;
+  }
+
+  private send(task: LoopTask, scriptOutput?: string): void {
+    this.inFlight = { taskId: task.id, started: false, dispatchedAt: this.host.clock.now() };
+    this.recordDispatch(task.id, "dispatched");
     this.host.dispatch.sendScheduled({
-      content: buildScheduledContent(task.prompt, task.id, task.interval),
+      content: buildScheduledContent(task.prompt, task.id, task.interval, scriptOutput),
       details: { taskId: task.id, prompt: task.prompt },
     });
-    return true;
+  }
+
+  private async check(flight: InFlight, run: Promise<ScriptOutcome>): Promise<void> {
+    let outcome: ScriptOutcome;
+    try {
+      outcome = await run;
+    } catch (error) {
+      outcome = { wake: true, output: `Script error:\n${String(error)}` };
+    }
+    if (this.stale() || this.inFlight !== flight) return;
+    this.inFlight = null;
+    const task = this.tasks.get(flight.taskId);
+    const now = this.host.clock.now();
+    if (task && now >= task.expiresAt) this.remove(task);
+    else if (task && !task.stopped) {
+      if (!outcome.wake) this.recordDispatch(task.id, "skipped");
+      // ponytail: a turn that started while the script ran re-queues the fire, so the script runs again once idle.
+      else if (!this.canDispatchNow()) task.pendingSince ??= now;
+      else this.send(task, outcome.output);
+    }
+    if (!this.inFlight) this.drain();
+    this.notify();
   }
 
   private canDispatchNow(): boolean {
@@ -358,7 +425,7 @@ export class SessionLoopScheduler {
 
   definitions(): TaskDefinition[] {
     return [...this.tasks.values()].map(
-      ({ id, prompt, interval, createdAt, expiresAt, stopped, anchorAt }) => ({
+      ({ id, prompt, interval, createdAt, expiresAt, stopped, anchorAt, script }) => ({
         id,
         prompt,
         interval,
@@ -366,6 +433,7 @@ export class SessionLoopScheduler {
         expiresAt,
         stopped,
         anchorAt,
+        ...(script ? { script } : {}),
       }),
     );
   }
@@ -389,7 +457,8 @@ export class SessionLoopScheduler {
       (task.anchorAt != null &&
         (!Number.isSafeInteger(task.anchorAt) ||
           task.anchorAt < 0 ||
-          task.anchorAt >= task.expiresAt))
+          task.anchorAt >= task.expiresAt)) ||
+      (task.script !== undefined && typeof task.script !== "string")
     )
       return null;
     try {
@@ -409,6 +478,7 @@ export class SessionLoopScheduler {
         pendingSince: null,
         anchorAt,
         nextFireAt: nextFireAfter(anchorAt, parsed.ms, now, task.expiresAt),
+        ...(task.script?.trim() ? { script: task.script } : {}),
       };
     } catch {
       return null;
@@ -506,9 +576,11 @@ export class SessionLoopScheduler {
       pending:
         !task.stopped &&
         (task.pendingSince != null ||
-          (this.inFlight?.taskId === task.id && !this.inFlight.started)),
+          (this.inFlight?.taskId === task.id && !this.inFlight.started && !this.inFlight.checking)),
       running: this.inFlight?.taskId === task.id && this.inFlight.started,
+      checking: this.inFlight?.taskId === task.id && this.inFlight.checking === true,
       stopped: task.stopped,
+      has_script: task.script != null,
       ...(task.lastDispatch ? { last_dispatch: task.lastDispatch } : {}),
     };
   }
@@ -534,6 +606,12 @@ function compareDue(a: LoopTask, b: LoopTask): number {
   const created = a.createdAt - b.createdAt;
   if (created !== 0) return created;
   return a.id.localeCompare(b.id);
+}
+
+function assertScriptSize(script: string): void {
+  if (Buffer.byteLength(script, "utf8") > PROMPT_MAX_BYTES) {
+    throw new LoopError("SCRIPT_TOO_LARGE", "script exceeds 25,000 bytes");
+  }
 }
 
 function iso(ms: number | null): string | null {

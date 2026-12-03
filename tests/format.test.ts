@@ -21,7 +21,9 @@ function item(
     expires_at: new Date(now + 7 * 24 * 60 * 60_000).toISOString(),
     pending: false,
     running: false,
+    checking: false,
     stopped: false,
+    has_script: false,
     ...partial,
   };
 }
@@ -87,5 +89,20 @@ describe("format", () => {
     expect(formatLoopList([], now)).toBe("No session loops.");
     expect(formatLoopList(items, now)).toBe("[loop] next 4m · check deploy");
     expect(formatLoopList(items, now)).not.toContain("ab12");
+  });
+
+  it("marks script loops, their check, and a skipped last fire", () => {
+    expect(formatLoopLine(item({ id: "a", has_script: true }), now)).toBe(
+      "[loop] next 4m · script · check deploy",
+    );
+    expect(formatLoopLine(item({ id: "a", has_script: true, checking: true }), now)).toBe(
+      "[loop] checking · script · check deploy",
+    );
+    const skipped = item({
+      id: "a",
+      has_script: true,
+      last_dispatch: { status: "skipped", at: new Date(now).toISOString() },
+    });
+    expect(formatLoopLine(skipped, now)).toBe("[loop] next 4m · script skipped · check deploy");
   });
 });

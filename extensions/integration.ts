@@ -19,6 +19,7 @@ import { pickLoopToManage } from "./list-ui.js";
 import { loopScheduleInstruction, resolveMaintenancePrompt } from "./prompt.js";
 import type { CreateResult, MutationOutcome, UpdateInput } from "./scheduler.js";
 import { Scheduler } from "./scheduler.js";
+import type { ScriptRunner } from "./script.js";
 import {
   LOOP_CUSTOM_TYPE,
   LOOP_SCHEDULE_INSTRUCTION_CUSTOM_TYPE,
@@ -30,14 +31,19 @@ interface CreateToolInput {
   prompt?: string;
   interval?: string;
   fire_immediately?: boolean;
+  script?: string;
 }
 
 export class LoopIntegration {
   private ctx: ExtensionContext | null = null;
   private lastWidget = "";
+  private scripts = new AbortController();
   private readonly scheduler: Scheduler;
 
-  constructor(private readonly pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry">) {
+  constructor(
+    private readonly pi: Pick<ExtensionAPI, "sendMessage" | "appendEntry">,
+    runScript?: ScriptRunner,
+  ) {
     this.scheduler = new Scheduler({
       clock: { now: () => Date.now() },
       dispatch: {
@@ -54,6 +60,13 @@ export class LoopIntegration {
             { triggerTurn: true },
           );
         },
+        runScript: runScript
+          ? (script, taskId) => {
+              const ctx = this.ctx;
+              if (!ctx) return Promise.reject(new Error("Loop session is not active."));
+              return runScript(script, taskId, ctx, this.scripts.signal);
+            }
+          : undefined,
       },
       onChange: () => this.refreshWidget(),
       saveDefinitions: (tasks) => {
@@ -106,6 +119,8 @@ export class LoopIntegration {
     const ctx = this.ctx;
     this.ctx = null;
     this.lastWidget = "";
+    this.scripts.abort();
+    this.scripts = new AbortController();
     this.scheduler.dispose();
     if (ctx?.hasUI) ctx.ui.setWidget(WIDGET_ID, undefined);
   }
@@ -113,12 +128,18 @@ export class LoopIntegration {
   createTool(params: CreateToolInput) {
     const outcome = hasSchedulerId(params.id)
       ? this.scheduler.update(
-          toUpdateInput({ id: params.id, prompt: params.prompt, interval: params.interval }),
+          toUpdateInput({
+            id: params.id,
+            prompt: params.prompt,
+            interval: params.interval,
+            script: params.script,
+          }),
         )
       : this.scheduler.create({
           prompt: requireCreateField(params.prompt, "prompt"),
           interval: requireCreateField(params.interval, "interval"),
           fireImmediately: params.fire_immediately === true,
+          script: params.script,
         });
     return this.mutationResult(describeCreateResult(outcome.value), outcome, outcome.value);
   }
@@ -263,13 +284,14 @@ function requireCreateField(value: string | undefined, name: "prompt" | "interva
   return value;
 }
 
-function toUpdateInput(params: { id: string; prompt?: string; interval?: string }): UpdateInput {
-  if (params.prompt != null && params.interval != null) {
-    return { id: params.id, prompt: params.prompt, interval: params.interval };
+function toUpdateInput(params: UpdateInput): UpdateInput {
+  if (params.prompt == null && params.interval == null && params.script == null) {
+    throw new LoopError(
+      "NOTHING_TO_UPDATE",
+      "nothing to update: provide interval, prompt, and/or script",
+    );
   }
-  if (params.prompt != null) return { id: params.id, prompt: params.prompt };
-  if (params.interval != null) return { id: params.id, interval: params.interval };
-  throw new LoopError("NOTHING_TO_UPDATE", "nothing to update: provide interval and/or prompt");
+  return params;
 }
 
 function textResult(text: string, details: CreateResult | Record<string, never> = {}) {

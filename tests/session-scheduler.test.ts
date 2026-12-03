@@ -4,6 +4,7 @@ import { type LoopMessageDetails, PROMPT_MAX_BYTES } from "../extensions/prompt.
 import {
   DISPATCH_CONFIRM_MS,
   type LoopDispatch,
+  type ScriptOutcome,
   SessionLoopScheduler,
   type TaskDefinition,
   TTL_MS,
@@ -480,5 +481,100 @@ describe("session scheduler", () => {
       expect(error).toBeInstanceOf(LoopError);
       expect((error as LoopError).code).toBe("PROMPT_TOO_LARGE");
     }
+  });
+});
+
+describe("loop scripts", () => {
+  function scripted(outcome: () => Promise<ScriptOutcome>) {
+    const ctx = setup();
+    const runs: Array<{ script: string; taskId: string }> = [];
+    ctx.dispatch.runScript = (script, taskId) => {
+      runs.push({ script, taskId });
+      return outcome();
+    };
+    const created = ctx.scheduler.create({
+      prompt: "check deploy",
+      interval: "5m",
+      script: "return false",
+    }).value;
+    ctx.clock.nowMs = Date.parse(created.next_fire_at!);
+    return { ...ctx, runs, created };
+  }
+
+  it("skips the fire without a turn when the script declines, and keeps the cadence", async () => {
+    const { clock, scheduler, sent, runs, created } = scripted(async () => ({ wake: false }));
+    scheduler.tick();
+    expect(runs).toEqual([{ script: "return false", taskId: created.id }]);
+    expect(scheduler.list()[0]).toMatchObject({ checking: true, pending: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toHaveLength(0);
+    const [item] = scheduler.list();
+    expect(item).toMatchObject({ checking: false, has_script: true });
+    expect(item!.last_dispatch?.status).toBe("skipped");
+    expect(item!.next_fire_at).toBe(new Date(clock.nowMs + 5 * 60_000).toISOString());
+  });
+
+  it("fires with the script output appended when the script wakes the model", async () => {
+    const { scheduler, sent } = scripted(async () => ({ wake: true, output: "deploy failed" }));
+    scheduler.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.content).toContain("check deploy");
+    expect(sent[0]!.content).toContain("Loop script result");
+    expect(sent[0]!.content).toContain("deploy failed");
+  });
+
+  it("fires with the error when the script runner rejects", async () => {
+    const { scheduler, sent } = scripted(() => Promise.reject(new Error("boom")));
+    scheduler.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.content).toContain("Script error:\nError: boom");
+  });
+
+  it("does not time out or start a script check, and re-queues it if the session got busy", async () => {
+    let finish!: (outcome: ScriptOutcome) => void;
+    const { clock, dispatch, scheduler, sent, runs } = scripted(
+      () => new Promise((resolve) => (finish = resolve)),
+    );
+    scheduler.tick();
+    scheduler.markStarted();
+    clock.advance(DISPATCH_CONFIRM_MS + 1);
+    scheduler.tick();
+    scheduler.handleSettled();
+    expect(scheduler.list()[0]!.checking).toBe(true);
+    dispatch.idle = false;
+    finish({ wake: true, output: "x" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toHaveLength(0);
+    expect(scheduler.list()[0]!.pending).toBe(true);
+    dispatch.idle = true;
+    scheduler.tick();
+    expect(runs).toHaveLength(2);
+  });
+
+  it("sets, clears and persists the script with the definition", () => {
+    const { scheduler, snapshots, clock } = setup();
+    const { id } = scheduler.create({ prompt: "p", interval: "5m", script: "return 1" }).value;
+    expect(snapshots.at(-1)![0]!.script).toBe("return 1");
+    scheduler.update({ id, script: "return 2" });
+    expect(snapshots.at(-1)![0]!.script).toBe("return 2");
+
+    const restored = setup().scheduler;
+    clock.advance(60_000);
+    restored.startSession(snapshots.at(-1)!);
+    expect(restored.definitions()[0]!.script).toBe("return 2");
+    expect(restored.list()[0]!.has_script).toBe(true);
+
+    scheduler.update({ id, script: "" });
+    expect(snapshots.at(-1)![0]).not.toHaveProperty("script");
+    expect(scheduler.list()[0]!.has_script).toBe(false);
+    expect(() => scheduler.update({ id, script: "x".repeat(PROMPT_MAX_BYTES + 1) })).toThrow(
+      LoopError,
+    );
   });
 });

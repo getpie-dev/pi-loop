@@ -15,6 +15,7 @@ extensions/scheduler.ts   # Host-independent Scheduler: orchestration and checkp
 extensions/session-scheduler.ts # SessionLoopScheduler: authoritative tasks, dispatch state, timers
 extensions/interval.ts    # Compact interval parse
 extensions/prompt.ts      # /loop instruction + scheduled fire content
+extensions/script.ts      # Loop scripts: Pi's public codemode tool run outside a turn (models, store; no tools)
 extensions/format.ts      # TUI widget and /loops list formatting
 extensions/types.ts       # customType constants
 tests/                    # Scheduler capability, Pi integration/wiring, session scheduler, persistence, formatting

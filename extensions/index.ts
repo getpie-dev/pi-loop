@@ -1,6 +1,7 @@
 import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { LoopIntegration } from "./integration.js";
+import { createScriptRunner } from "./script.js";
 
 // Single object, not anyOf: Anthropic convertTools only copies top-level properties,
 // so a Union schema arrives as an empty input_schema.
@@ -20,6 +21,12 @@ const SchedulerCreateParams = Type.Object(
       Type.Boolean({
         description:
           "Fire once on create in addition to the interval. Ignored when updating with id",
+      }),
+    ),
+    script: Type.Optional(
+      Type.String({
+        description:
+          "Optional codemode JavaScript (async function body) run each time the loop is due, before any model turn. Return undefined, null or false (or call exit() without output) to skip this fire; return a value or produce output to fire with it appended. A throw or timeout fires with the error. Has models (e.g. models.classify) and store/load, but no tools. With id, replaces the script; an empty string removes it",
       }),
     ),
     id: Type.Optional(
@@ -53,10 +60,13 @@ export default function piLoopExtension(pi: ExtensionAPI): void {
     );
   }
 
-  const loop = new LoopIntegration({
-    sendMessage: (message, options) => pi.sendMessage(message, options),
-    appendEntry: (customType, data) => pi.appendEntry(customType, data),
-  });
+  const loop = new LoopIntegration(
+    {
+      sendMessage: (message, options) => pi.sendMessage(message, options),
+      appendEntry: (customType, data) => pi.appendEntry(customType, data),
+    },
+    createScriptRunner(pi),
+  );
   pi.on("session_start", (event, ctx) => loop.recover(ctx, event.reason));
   pi.on("agent_start", () => loop.agentStarted());
   pi.on("agent_settled", (_event, ctx) => loop.agentSettled(ctx));
